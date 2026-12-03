@@ -2925,16 +2925,21 @@ module.exports = { play, MATCH_BURST };
   }
 
   /** 震动反馈（清单#9）：拧钉轻震 / 消除中震 / 木板落地重震。
-   *  H5 走 navigator.vibrate（支持的安卓浏览器生效）；正式版把这里换成 wx.vibrateShort 即可。 */
+   *  H5 走 navigator.vibrate（支持的安卓浏览器生效）；正式版把这里换成 wx.vibrateShort 即可。
+   *  不把时长简单相加：转子马达有 30-60ms 起振时间，28ms 的短段会被部分机型直接吞掉，
+   *  表现为震动「时有时无」——改成「震动+停顿交替」的 pattern，且消除/落板段 ≥60ms 保证起振。 */
   function buzz(events) {
     if (!profile.settings.vibrate || !navigator.vibrate) return;
-    let ms = 0;
+    const segs = [];
     for (const ev of events || []) {
-      if (ev.type === 'match') ms += 28;
-      else if (ev.type === 'boardFall') ms += 42;
-      else if (ev.type === 'pick') ms += 10;
+      if (ev.type === 'match') segs.push(60);
+      else if (ev.type === 'boardFall') segs.push(75);
+      else if (ev.type === 'pick') segs.push(14);
     }
-    if (ms) { try { navigator.vibrate(Math.min(ms, 130)); } catch (e) { /* ignore */ } }
+    if (!segs.length) return;
+    const capped = segs.slice(0, 4).map((ms) => Math.min(ms, 130));
+    const pattern = capped.length === 1 ? capped : capped.reduce((acc, ms, i) => (i ? acc.concat(40, ms) : [ms]), []);
+    try { navigator.vibrate(pattern); } catch (e) { /* ignore */ }
   }
 
   /** 音效 + 震动统一出口 */
