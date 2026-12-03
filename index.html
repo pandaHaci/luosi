@@ -154,9 +154,10 @@ dialog::backdrop{background:#3c4b4866}
 @keyframes roomPop{0%{opacity:0;transform:scale(.25)}55%{opacity:1;transform:scale(1.18)}100%{opacity:1;transform:scale(1)}}
 .cottage-bubble{display:flex;align-items:center;justify-content:center;gap:9px;margin:9px 0 2px}
 .cottage-cat{font-size:27px;animation:catBob 1.2s ease-in-out infinite alternate}
+.cottage-cat-img{width:32px;height:32px;object-fit:contain;animation:catBob 1.2s ease-in-out infinite alternate}
 @keyframes catBob{from{transform:translateY(0)}to{transform:translateY(-4px)}}
-.room-wait-cat{animation:catBob 1.6s ease-in-out infinite alternate;transform-box:fill-box;transform-origin:center}
-@media(prefers-reduced-motion:reduce){.room-pop,.cottage-cat,.room-wait-cat{animation:none}}
+.room-wait-cat,.room-cat-img{animation:catBob 1.6s ease-in-out infinite alternate;transform-box:fill-box;transform-origin:center}
+@media(prefers-reduced-motion:reduce){.room-pop,.cottage-cat,.cottage-cat-img,.room-wait-cat,.room-cat-img{animation:none}}
 .cottage-say{font-size:13px;font-weight:700;color:#8a653a;background:#fff6dd;border:1px solid #e8d0a0;border-radius:15px;padding:8px 13px}
 /* 排行榜 */
 .brand-tools{display:flex;align-items:center;gap:7px}
@@ -3374,7 +3375,7 @@ module.exports = { play, MATCH_BURST };
       '<p class="dialog-kicker">第 ' + lv + ' 关 · 修复完成</p>' +
       '<h1>小屋添新啦</h1>' +
       roomScene(clearedSet, lv) +
-      '<div class="cottage-bubble"><span class="cottage-cat">😺</span><span class="cottage-say">' + esc2(bubble) + '</span></div>' +
+      '<div class="cottage-bubble"><img class="cottage-cat-img" src="' + mascotImg.src + '" alt="小橘猫"><span class="cottage-say">' + esc2(bubble) + '</span></div>' +
       '<div class="modal-actions">' + btn('查看本关成绩', 'cottage-continue', 'primary', 'play') + '</div>');
   }
 
@@ -3544,6 +3545,9 @@ module.exports = { play, MATCH_BURST };
   function roomScene(cleared, highlight) {
     const has = (n) => cleared.has(n);
     const g = (n, svg) => (has(n) ? (n === highlight ? '<g class="room-pop">' + svg + '</g>' : svg) : '');
+    /* 与棋盘上「被压住的小橘猫」同一张素材：SVG image 直接引用内联 dataURL */
+    const catSrc = mascotImg.src;
+    const catImg = (x, y, w, h, cls) => '<image class="' + cls + '" href="' + catSrc + '" xlink:href="' + catSrc + '" x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" preserveAspectRatio="xMidYMid meet"/>';
     let s = '<svg class="room-scene" viewBox="0 0 360 240" preserveAspectRatio="xMidYMid meet" role="img" aria-label="我的小屋场景">';
     /* —— 房间基底：墙 / 踢脚线 / 地板 —— */
     s += '<rect x="0" y="0" width="360" height="172" fill="#f7ecd9"/>'
@@ -3581,7 +3585,7 @@ module.exports = { play, MATCH_BURST };
     s += g(19, '<g fill="none" stroke="#fff2d9" stroke-width="2"><ellipse cx="190" cy="210" rx="80" ry="20"/><ellipse cx="190" cy="210" rx="54" ry="12"/></g><g fill="#fff2d9"><circle cx="150" cy="206" r="2"/><circle cx="190" cy="214" r="2"/><circle cx="230" cy="206" r="2"/><circle cx="170" cy="212" r="2"/><circle cx="210" cy="212" r="2"/></g>');
     /* 17 柔软坐垫 + 20 小橘猫入住 */
     s += g(17, '<g><rect x="104" y="192" width="38" height="15" rx="7" fill="#f7d9a8"/><rect x="106" y="188" width="34" height="10" rx="5" fill="#fbe7c3"/></g>');
-    s += g(20, '<text x="110" y="200" font-size="22">😺</text>');
+    s += g(20, '<ellipse cx="123" cy="202" rx="19" ry="4" fill="#8a653a" opacity="0.18"/>' + catImg(99, 157, 48, 48, 'room-cat-img'));
     /* 2 小木桌 + 10 暖光台灯 */
     s += g(2, '<g><rect x="152" y="150" width="78" height="9" rx="3" fill="#a9744a"/><rect x="158" y="159" width="7" height="38" fill="#8a653a"/><rect x="217" y="159" width="7" height="38" fill="#8a653a"/><rect x="158" y="182" width="66" height="5" fill="#b5854e"/></g>');
     s += g(10, '<g><circle cx="176" cy="138" r="9" fill="#f7d774" opacity="0.45"/><path d="M166,146 l20,0 -6,-16 -8,0 z" fill="#e8a06a"/><rect x="173" y="146" width="6" height="5" fill="#6b4510"/></g>');
@@ -3595,9 +3599,10 @@ module.exports = { play, MATCH_BURST };
     s += g(12, '<g><rect x="302" y="140" width="46" height="56" rx="3" fill="#a9744a"/><line x1="325" y1="140" x2="325" y2="196" stroke="#8a653a" stroke-width="2"/><rect x="306" y="148" width="15" height="18" rx="2" fill="#b5854e"/><rect x="329" y="148" width="15" height="18" rx="2" fill="#b5854e"/><rect x="306" y="172" width="15" height="18" rx="2" fill="#b5854e"/><rect x="329" y="172" width="15" height="18" rx="2" fill="#b5854e"/><circle cx="313" cy="157" r="1.6" fill="#6b4510"/><circle cx="336" cy="157" r="1.6" fill="#6b4510"/><circle cx="313" cy="181" r="1.6" fill="#6b4510"/><circle cx="336" cy="181" r="1.6" fill="#6b4510"/></g>');
     s += g(16, '<g><path d="M316,126 l18,0 -3,14 -12,0 z" fill="#5b7ba6"/><path d="M325,126 q0,-10 -7,-14 q9,1 9,10 q1,-11 8,-13 q-7,3 -6,17" fill="#7d9a6a"/></g>');
     s += g(9, '<g><rect x="268" y="186" width="30" height="17" rx="3" fill="#c96f4a"/><path d="M274,186 q9,-8 18,0" fill="none" stroke="#8a653a" stroke-width="3"/><rect x="280" y="193" width="6" height="4" rx="1" fill="#f7d774"/></g>');
-    /* 空房等待猫：小橘猫还没正式入住（第 20 关）也一直蹲在屋里等，房间不再空荡荡 */
+    /* 空房等待猫：小橘猫还没正式入住（第 20 关）也一直蹲在屋里等，房间不再空荡荡；沿用棋盘被压住的同一张原型图 */
     if (!has(20)) {
-      s += '<g class="room-wait-cat"><text x="188" y="214" font-size="24" text-anchor="middle">🐱</text></g>';
+      s += '<ellipse cx="190" cy="228" rx="27" ry="5" fill="#8a653a" opacity="0.18"/>'
+        + catImg(154, 160, 72, 72, 'room-wait-cat');
     }
     s += '</svg>';
     return s;
