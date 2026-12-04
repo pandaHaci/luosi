@@ -940,10 +940,15 @@ function tap(state, screwId, poseProvider, opts) {
   resolveBoards(state, events);
   if (state.matched >= state.total) {
     state.status = 'won';
+    state.loseReason = null;
     events.push({ type: 'win' });
   } else if (state.tray.length >= state.capacity) {
     state.status = 'lost';
+    state.loseReason = 'tray-full';
     events.push({ type: 'lose', reason: 'tray-full' });
+  } else {
+    // 板全空但剩余螺丝永远凑不齐对子：立即判负，别让画面挂着假「修好了」干瞪眼
+    checkEndgameDeadlock(state, events);
   }
   return { ok: true, events };
 }
@@ -998,7 +1003,10 @@ function sweep(state, ids) {
   // 关键：中间的螺丝被拿走，两侧同色可能重新相邻
   resolveTray(state, events);
   state.status = 'playing';
+  state.loseReason = null;
   events.push({ type: 'sweep', screws: picked });
+  // 复活/腾位后仍可能救不回（板全空且剩余无解）：继续判负，弹窗给撤回/重开
+  checkEndgameDeadlock(state, events);
   return { ok: true, events, moved: picked.length, restored: picked.length, revived };
 }
 
@@ -1024,10 +1032,14 @@ function takeSpare(state, screwId) {
   resolveTray(state, events);
   if (state.matched >= state.total) {
     state.status = 'won';
+    state.loseReason = null;
     events.push({ type: 'win' });
   } else if (state.tray.length >= state.capacity) {
     state.status = 'lost';
+    state.loseReason = 'tray-full';
     events.push({ type: 'lose', reason: 'tray-full' });
+  } else {
+    checkEndgameDeadlock(state, events);
   }
   return { ok: true, events };
 }
@@ -1064,6 +1076,126 @@ function canRescue(state, options) {
   return { ok: false, reason: 'no-rescue' };
 }
 
+/* --------------------------- 终局死局检测 --------------------------- */
+
+/** 木板是否全部拆完（终局状态：剩余螺丝只在托盘/配件区） */
+function boardsAllGone(state) {
+  for (let i = 0; i < state.boards.length; i++) {
+    if (state.boards[i].status !== 'gone') return false;
+  }
+  return true;
+}
+
+/**
+ * 终局可解性（完整搜索，供死局判定与引导提示共用）。
+ *
+ * 背景：板全空后玩家唯一能做的是「移出」（托盘→配件区）和「取回」（配件区→托盘尾），
+ * 没有任何新螺丝可点。若剩余螺丝在这种操作下永远凑不齐相邻同色对，
+ * status 会永远停在 playing——画面却还挂着「机关修好了」，玩家只能干瞪眼（线上反馈缺陷）。
+ *
+ * 搜索以「颜色序列」为状态（消除只看颜色，不依赖几何位姿），操作集：
+ * - takeSpare：任取一枚配件区螺丝放到托盘尾（受托盘容量限制，放满未消即判负）
+ * - sweep（allowSweep=true 时）：把托盘里任意 1~2 枚移到配件区（受配件区容量限制）
+ *   搜索不计道具消耗——只有「哪怕道具无限也救不回」才判死局，宁可漏判不可错杀。
+ * 每步后按规则连续消尾（相邻同色成对消除，与 resolveTray 同语义）。
+ * 终局剩余 ≤6 枚（托盘 ≤capacity-1 + 配件区 ≤2）、每色偶数，状态空间极小，毫秒级。
+ *
+ * @param {object} state
+ * @param {object} [options] { allowSweep:boolean = true }
+ * @returns {{ok:boolean, reason?:'odd-count'|'no-solution'}}
+ */
+function endgameSolvable(state, options) {
+  const allowSweep = !(options && options.allowSweep === false);
+  const cap = state.capacity || TRAY_SLOTS;
+  const spareCap = state.spareCapacity || SPARE_SLOTS;
+  const tray0 = state.tray.map(function (id) { return colorOf(state, id); });
+  const spare0 = state.spare.map(function (id) { return colorOf(state, id); }).sort();
+
+  // 结果缓存：同一颜色配置（+模式/是否允许移出）直接复用，UI 每次刷新调用也不抖
+  const cacheKey = (allowSweep ? 'S' : 'P') + '|' + cap + '/' + spareCap + '|' + tray0.join(',') + '|' + spare0.join(',');
+  const cache = endgameSolvable._cache || (endgameSolvable._cache = new Map());
+  if (cache.has(cacheKey)) return cache.get(cacheKey);
+  if (cache.size > 128) cache.clear();
+
+  let result;
+  // 快筛：消除只能成对，任一颜色剩余奇数枚 → 必然无解
+  const counts = {};
+  tray0.concat(spare0).forEach(function (c) { counts[c] = (counts[c] || 0) + 1; });
+  let odd = false;
+  for (const c in counts) if (counts[c] % 2 !== 0) { odd = true; break; }
+  if (odd) {
+    result = { ok: false, reason: 'odd-count' };
+  } else if (!tray0.length && !spare0.length) {
+    result = { ok: true };
+  } else {
+    const seen = new Set();
+    const keyOf = function (t, sp) { return t.join(',') + '|' + sp.join(','); };
+    // 尾部连续消除（与 resolveTray 同语义：只比较槽尾相邻两枚，消完重查）
+    const settle = function (t) {
+      const arr = t.slice();
+      let guard = 0;
+      while (arr.length >= 2 && guard++ < 10 && arr[arr.length - 1] === arr[arr.length - 2]) {
+        arr.pop();
+        arr.pop();
+      }
+      return arr;
+    };
+    const dfs = function (t, sp) {
+      if (!t.length && !sp.length) return true;
+      const k = keyOf(t, sp);
+      if (seen.has(k)) return false;
+      seen.add(k);
+      // takeSpare：任取一枚配件区螺丝放到托盘尾
+      if (t.length < cap) {
+        for (let i = 0; i < sp.length; i++) {
+          const nsp = sp.slice();
+          nsp.splice(i, 1);
+          const nt = settle(t.concat([sp[i]]));
+          if ((nt.length < cap || (!nt.length && !nsp.length)) && dfs(nt, nsp)) return true;
+        }
+      }
+      // sweep：把托盘里任意 1~2 枚移到配件区（不计道具消耗，允许反复使用）
+      if (allowSweep && sp.length < spareCap) {
+        for (let i = 0; i < t.length; i++) {
+          const nt1 = t.slice();
+          nt1.splice(i, 1);
+          if (dfs(settle(nt1), sp.concat([t[i]]).sort())) return true;
+        }
+        if (sp.length + 2 <= spareCap) {
+          for (let i = 0; i < t.length; i++) {
+            for (let j = i + 1; j < t.length; j++) {
+              const rest = t.slice();
+              rest.splice(j, 1);
+              rest.splice(i, 1);
+              if (dfs(settle(rest), sp.concat([t[i], t[j]]).sort())) return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
+    result = dfs(settle(tray0), spare0) ? { ok: true } : { ok: false, reason: 'no-solution' };
+  }
+  cache.set(cacheKey, result);
+  return result;
+}
+
+/**
+ * 终局死局判定：木板全空、还没消完、且「道具无限也救不回」→ 立即判负。
+ * 否则画面会一直挂着「机关修好了」的假象，status 永远 playing（软锁死）。
+ * 判负后失败弹窗提供撤回/重开入口（撤回在 lost 状态下依然可用）。
+ */
+function checkEndgameDeadlock(state, events) {
+  if (state.status !== 'playing' || state.matched >= state.total) return false;
+  if (!boardsAllGone(state)) return false;
+  const r = endgameSolvable(state, { allowSweep: true });
+  if (r.ok) return false;
+  state.status = 'lost';
+  state.loseReason = 'deadlock';
+  events.push({ type: 'lose', reason: 'deadlock' });
+  return true;
+}
+
 function undo(state) {
   if (state.status === 'won') return { ok: false, reason: 'ended', events: [] };
   if (!state.history.length) return { ok: false, reason: 'nothing', events: [] };
@@ -1072,6 +1204,7 @@ function undo(state) {
   // restore 不碰 undos（快照里没有这个字段），所以计数天然不会被回滚
   restore(state, snap);
   state.status = 'playing';
+  state.loseReason = null;
   state.undos = (state.undos || 0) + 1;
   return { ok: true, events: [{ type: 'undo' }], left: undoLeft(state) };
 }
@@ -1229,6 +1362,9 @@ module.exports = {
   takeSpare,
   canRescue,
   solve,
+  boardsAllGone,
+  endgameSolvable,
+  checkEndgameDeadlock,
   snapshot,
   restore
 };
@@ -2050,10 +2186,19 @@ function createRenderer(ctx, opts) {
 
     r.drawMascot(ctx, 161, 207, 158, 171, state.status === 'won', o);
 
-    // 全部拆空后的提示
+    // 全部拆空后的提示：只有真正过关才说「修好了」，
+    // 否则暂存槽里还剩螺丝时挂这句会误导玩家以为已经通关（线上反馈缺陷）
     let alive = 0;
     for (let i = 0; i < state.boards.length; i++) if (state.boards[i].status !== 'gone') alive++;
-    if (alive === 0) text(ctx, '机关修好了！', 240, 127, 24, '#704c32', 800);
+    if (alive === 0) {
+      const left = state.tray.length + (state.spare ? state.spare.length : 0);
+      if (state.status === 'won' || left === 0) {
+        text(ctx, '机关修好了！', 240, 127, 24, '#704c32', 800);
+      } else {
+        text(ctx, '木板全拆完了！', 240, 112, 24, '#704c32', 800);
+        text(ctx, '还剩 ' + left + ' 颗螺丝没消掉', 240, 143, 15, '#a05a32', 700);
+      }
+    }
   };
 
   r.drawMascot = function (ctx, x, y, w, h, happy, o) {
@@ -2911,6 +3056,16 @@ module.exports = { play, MATCH_BURST };
     } else if (!nearFull) {
       updateUI._nearFullWarned = false;
     }
+    // 终局引导：木板全拆完但槽里还剩螺丝、且不动「移出」道具就凑不齐对子时，
+    // 主动告诉玩家还差什么——否则画面只有一句静态字，玩家不知道卡住了（线上反馈缺陷）
+    const endgameLeft = state.tray.length + state.spare.length;
+    if (state.status === 'playing' && endgameLeft > 0 && core.boardsAllGone(state)
+      && !core.endgameSolvable(state, { allowSweep: false }).ok) {
+      if (!updateUI._endgameHintKey || updateUI._endgameHintKey !== state.levelId) {
+        updateUI._endgameHintKey = state.levelId;
+        toast('💡 木板全拆完了！还剩 ' + endgameLeft + ' 颗螺丝，用「移出」道具腾位凑同色对子');
+      }
+    }
     $('slotNote').textContent = (state.capacity === 5 ? '五格悠闲' : '四格挑战') + ' · 相邻消除';
     $('btnUndo').disabled = !core.canUndo(state);
     const uLeft = core.undoLeft(state);
@@ -3459,9 +3614,14 @@ module.exports = { play, MATCH_BURST };
         '<button class="button soft" data-action="buy-revive">' + icon('shop') + '¥1 购买移出并复活</button>' +
         '<p class="fine-print">复活后选两枚螺丝移到配件区，它们停在那里随时可取回，不会卡在棋盘上</p>';
     }
+    // 终局死局（板全空但剩余螺丝道具无限也配不成对）与满槽判负分开表述
+    const deadlock = state.loseReason === 'deadlock';
+    const lostTitle = deadlock
+      ? '木板拆完了 · 剩余螺丝卡死了'
+      : (hopeless ? (state.capacity === 5 ? '五格已满 · 这局卡死了' : '四格已满 · 这局卡死了') : (state.capacity === 5 ? '五格已满' : '四格已满'));
     setDialog('lost',
       '<div class="dialog-mascot">🙀</div>' +
-      '<h1>' + (hopeless ? (state.capacity === 5 ? '五格已满 · 这局卡死了' : '四格已满 · 这局卡死了') : (state.capacity === 5 ? '五格已满' : '四格已满')) + '</h1>' +
+      '<h1>' + lostTitle + '</h1>' +
       '<p class="loss-progress">已消除 ' + state.matched + ' / ' + state.total + ' 枚 · ' + pct + '%</p>' +
       '<div class="lost-tray" aria-label="失败时的暂存顺序">' + trayHtml + '</div>' +
       (canRevive && !hopeless ? '' : '<p class="fine-print">进入顺序 → 最后一枚已描边</p>') +
