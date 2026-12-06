@@ -2974,33 +2974,65 @@ function lose(c) {
 
 /* ---------------------------- 背景音乐（H5） ---------------------------- */
 /**
- * BGM 播放：bgm.js 渲染出的循环 buffer 用 loop=true 无缝循环。
- * 与逐音调度的音效不同，loop buffer 天然免疫挂起/时钟漂移：
- * context 挂起时整条暂停，resume 后从暂停点继续，循环点永不丢。
+ * BGM 播放：主路径 fetch 同目录 bgm.mp3（用户曲 0.75x 放慢版，102BPM），
+ * decodeAudioData 后 loop=true 循环。loop buffer 天然免疫挂起/时钟漂移：
+ * context 挂起时整条暂停，resume 后从暂停点继续。
+ * fetch 失败（file:// 直开等场景）回退到 bgm.js 合成曲，playbackRate 压到
+ * 0.75 与用户曲的 102BPM 保持一致的节奏感。
  *
- * 小程序端走 assets/bgm.wav + InnerAudioContext（页面层负责），这里直接跳过。
- * 渲染固定用 22050Hz（与 ctx.sampleRate 不同时浏览器自动重采样），~100ms 一次性成本。
+ * 小程序端走 assets/bgm.mp3 + InnerAudioContext（页面层负责），这里直接跳过。
  */
 let bgmSource = null;
 let bgmGain = null;
-let bgmData = null;
+let bgmData = null;      // 合成回退用的 PCM
+let bgmBuffer = null;    // mp3 解码结果（缓存，切开关不重复解码）
+let bgmLoading = null;   // 进行中的加载 Promise
+
+/** 加载 bgm.mp3 并解码；任何环境问题/失败都 resolve(null) 走合成回退 */
+function loadBgmBuffer(c) {
+  return new Promise((resolve) => {
+    let url;
+    try {
+      const base = typeof location !== 'undefined' ? location.href : 'file:///';
+      url = new URL('bgm.mp3', base).href;
+    } catch (e) { return resolve(null); }
+    fetch(url)
+      .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('http ' + r.status))))
+      .then((ab) => c.decodeAudioData(ab))
+      .then((buf) => resolve(buf))
+      .catch(() => resolve(null));
+  });
+}
+
+function playBgmBuffer(c, buf, rate) {
+  bgmSource = c.createBufferSource();
+  bgmSource.buffer = buf;
+  bgmSource.loop = true;
+  if (rate) bgmSource.playbackRate.value = rate;
+  bgmGain = c.createGain();
+  bgmGain.gain.value = 0.4; // 留 headroom 不压过音效
+  bgmSource.connect(bgmGain).connect(c.destination);
+  if (c.state !== 'running') resumeCtx(c); // 挂起时先拉起；buffer start 不怕排队
+  bgmSource.start(0);
+}
 
 function startBgm(enabled, ctxOverride) {
   if (!enabled) { stopBgm(); return; }
   const c = ctxOverride || ensureCtx();
   if (!c || isMiniProgram()) return;
   if (bgmSource) return; // 幂等：已在播
-  if (!bgmData) bgmData = bgm.render(22050);
-  const buf = c.createBuffer(1, bgmData.length, 22050);
-  buf.getChannelData(0).set(bgmData);
-  bgmSource = c.createBufferSource();
-  bgmSource.buffer = buf;
-  bgmSource.loop = true;
-  bgmGain = c.createGain();
-  bgmGain.gain.value = 0.4; // 合成端已限幅到 0.9 峰值，这里再留 headroom 不压过音效
-  bgmSource.connect(bgmGain).connect(c.destination);
-  if (c.state !== 'running') resumeCtx(c); // 挂起时先拉起；buffer start 不怕排队
-  bgmSource.start(0);
+  if (bgmBuffer) { playBgmBuffer(c, bgmBuffer); return; }
+  if (!bgmLoading) bgmLoading = loadBgmBuffer(c);
+  bgmLoading.then((buf) => {
+    if (!enabled) return;        // 等待期间开关被关掉
+    if (bgmSource) return;       // 已被其他路径启动
+    if (buf) { bgmBuffer = buf; playBgmBuffer(c, buf); return; }
+    // 回退：合成 chiptune，0.75 速率 ≈ 用户曲 102BPM 的律动感
+    if (!bgmData) bgmData = bgm.render(22050);
+    const b = c.createBuffer(1, bgmData.length, 22050);
+    b.getChannelData(0).set(bgmData);
+    playBgmBuffer(c, b, 0.75);
+  });
 }
 
 function stopBgm() {
