@@ -2583,15 +2583,19 @@ module.exports = { createRenderer, configure, coreScrewPos, HEAD, BOARD_SCALE, B
 /* ==== bgm  ← miniprogram/game/bgm.js ==== */
 __def("bgm", function (module, exports, require) {
 /**
- * 背景音乐：原创魔性 chiptune 循环（纯数学渲染，零音频依赖）
+ * 背景音乐：原创魔性 chiptune 循环 v2「摇摆螺号」（纯数学渲染，零音频依赖）
  * ---------------------------------------------------------------
- * 设计目标：羊了个羊式的「短循环 + 强节奏 + 上口旋律」，让人放着放着就跟着哼。
- * 结构：128 BPM、4/4、四小节（C - G - Am - F），16 拍 = 7.5s 无缝循环。
- * 编制（全部程序合成）：
- *   - 方形波主旋律（上口 hook，pentatonic 走向，尾音带引导音勾回开头）
- *   - 三角波贝斯（八分音符 root 高低八度交替，齿轮感永动）
- *   - 四踩 kick + 反拍 hat（bar 尾加 16 分碎点做 fill，勾人期待下一轮）
- *   - 反拍和弦短刺（每拍后半拍三和弦顿音，弹簧感）
+ * v1 复盘：128BPM 直拍 + C-G-Am-F 进行曲感，工整但不够上头。
+ * v2 魔性配方（缺一不可）：
+ *   1. **Swing shuffle**：8 分反拍从 0.5 推迟到 0.62 拍——瞬间从「踏步」变「蹦跳」
+ *   2. **一条 riff 念叨三遍**：bar1/2 同钩子只换尾音，bar3 低位应答，bar4 爬升接回
+ *      ——「重复 + 微变化」是洗脑的核心机制，绝不当和声学霸
+ *   3. **滑音起音（slide-in）**：长音从下方 78% 音高 40ms 滑入，「噗嗷」一声像人声
+ *   4. **高八度回声**：重音旋律音 +0.11s 叠一个高八度弱影，chip 广播喇叭味
+ *   5. **Backbeat 军鼓**：每小节 2/4 拍噪声爆点 + swing hat，groove 骨架
+ *   6. 尾音 A5 悬停 → 循环头 G5 半音级下行解决，每次循环都「落一下」，勾人期待
+ *
+ * 结构：134 BPM、4/4、四小节（C / G / Am / G），16 拍 ≈ 7.16s 无缝循环。
  *
  * 双端复用（作曲单一来源，改这里 = 两端一起换歌）：
  *   - H5：build-h5.js 内联本模块，sfx.js 调 render() 生成 AudioBuffer loop=true 循环
@@ -2601,38 +2605,45 @@ __def("bgm", function (module, exports, require) {
  * 确定性：噪声用固定种子 LCG，同一采样率两次渲染逐位一致（测试依赖）。
  */
 
-/** 每拍秒数：128 BPM */
-var BEAT = 60 / 128;
+/** 每拍秒数：134 BPM */
+var BEAT = 60 / 134;
 /** 循环总拍数：4 小节 × 4 拍 */
 var LOOP_BEATS = 16;
+/** Swing 量：8 分反拍位置（0.5=直拍，0.62≈经典 shuffle） */
+var SWING = 0.62;
 
 /* ---------------------------- 作曲数据 ---------------------------- */
 
-// 每小节贝斯 root（MIDI）：C3 / G2 / A2 / F2
-var BASS_ROOTS = [48, 43, 45, 41];
+// 每小节贝斯 root（MIDI）：C3 / G2 / A2 / G2（尾小节 G7 转 C 的「回勾」感）
+var BASS_ROOTS = [48, 43, 45, 43];
 
-// 主旋律 [起始拍, 时值拍, MIDI, 力度]。四小节 hook：起音勾人、尾音 D5 勾回开头 E5。
-var MELODY = [
-  // bar1 C：E-G-C6 高音起手，主题亮相
-  [0, 0.5, 76, 1.0], [0.5, 0.5, 79, 0.9], [1, 0.75, 84, 1.0], [1.75, 0.25, 79, 0.7],
-  [2, 0.5, 81, 0.9], [2.5, 0.5, 79, 0.85], [3, 0.5, 76, 0.85], [3.5, 0.5, 74, 0.8],
-  // bar2 G：绕回落 C5，问句收尾
-  [4, 0.5, 74, 0.9], [4.5, 0.5, 76, 0.85], [5, 0.75, 79, 1.0], [5.75, 0.25, 76, 0.7],
-  [6, 0.75, 74, 0.9], [6.75, 0.25, 71, 0.7], [7, 1.0, 72, 0.95],
-  // bar3 Am：低位起步向上推，情绪抬升
-  [8, 0.5, 69, 0.85], [8.5, 0.5, 72, 0.9], [9, 0.75, 76, 1.0], [9.75, 0.25, 72, 0.7],
-  [10, 0.5, 76, 0.9], [10.5, 0.5, 79, 0.9], [11, 1.0, 81, 1.0],
-  // bar4 F：G-F-E-D 阶梯下落，最后 D5 悬停半拍勾回开头 E5（循环魔性的关键）
-  [12, 0.5, 79, 0.9], [12.5, 0.5, 77, 0.85], [13, 0.75, 76, 0.95], [13.75, 0.25, 74, 0.75],
-  [14, 0.5, 72, 0.85], [14.5, 0.5, 74, 0.85], [15, 0.75, 76, 0.9], [15.75, 0.25, 74, 0.7]
-];
-
-// 和弦三音（MIDI，oct4）：反拍顿音用。C:CEG / G:GBD / Am:ACE / F:FAC
+// 反拍和弦三音（MIDI，oct4）：C:CEG / G:GBD / Am:ACE / G:GBD
 var CHORDS = [
   [60, 64, 67],
   [59, 62, 67],
   [60, 64, 69],
-  [60, 65, 69]
+  [59, 62, 67]
+];
+
+/**
+ * 主旋律 [起始拍, 时值拍, MIDI, 力度, 滑音?]
+ * 起始拍含 swing：每拍内 (0, 0.62) 成对 8 分；位置直接用「拍 + swing 偏移」写死。
+ * riff：G G E G A G C6 —— 念叨三遍换两个尾音，pentatonic 全程不出圈。
+ */
+var M = 0.62; // 反拍位置速记
+var MELODY = [
+  // bar1 C：hook 亮相，C6 滑音收头（高音亮点）
+  [0, 0.55, 79, 1.0], [M, 0.35, 79, 0.8], [1, 0.55, 76, 0.9], [1 + M, 0.35, 79, 0.75],
+  [2, 0.55, 81, 0.9], [2 + M, 0.35, 79, 0.8], [3, 1.0, 84, 1.0, 1],
+  // bar2 C：同一 riff 原样念叨第二遍，尾巴改 D6 制造「还没完」的悬置
+  [4, 0.55, 79, 1.0], [4 + M, 0.35, 79, 0.8], [5, 0.55, 76, 0.9], [5 + M, 0.35, 79, 0.75],
+  [6, 0.55, 81, 0.9], [6 + M, 0.35, 84, 0.8], [7, 1.0, 86, 1.0, 1],
+  // bar3 Am：低位应答（同节奏、低五度下行），对话感
+  [8, 0.55, 76, 0.9], [8 + M, 0.35, 76, 0.75], [9, 0.55, 74, 0.85], [9 + M, 0.35, 76, 0.7],
+  [10, 0.55, 79, 0.9], [10 + M, 0.35, 76, 0.75], [11, 1.0, 74, 0.9],
+  // bar4 G：C5→D5→E5→G5 爬升，尾音 A5 滑入悬停 1 拍 → 循环头 G5 下行解决（洗脑闭环）
+  [12, 0.55, 72, 0.85], [12 + M, 0.35, 74, 0.75], [13, 0.55, 76, 0.9], [13 + M, 0.35, 74, 0.75],
+  [14, 0.55, 79, 0.95], [14 + M, 0.35, 76, 0.8], [15, 1.0, 81, 1.0, 1]
 ];
 
 /* ---------------------------- 合成基元 ---------------------------- */
@@ -2671,7 +2682,7 @@ function makeNoise(seed) {
 /* ---------------------------- 主渲染 ---------------------------- */
 
 /**
- * 渲染整段循环。返回 Float32Array（长度恰好 = round(sampleRate × 7.5)，
+ * 渲染整段循环。返回 Float32Array（长度恰好 = round(sampleRate × LOOP_SECONDS)，
  * 末尾即循环点，loop=true 播放零间隙）。
  * 不依赖 AudioContext/DOM，Node 与浏览器均可直接调用。
  */
@@ -2680,79 +2691,93 @@ function render(sampleRate) {
   var n = Math.round(sr * BEAT * LOOP_BEATS);
   var out = new Float32Array(n);
   var noise = makeNoise(0x51C0);
-  var i, j, t0, start, end, phase, f;
+  var i, j, start, end;
 
-  // 逐音符直接往采样上叠（事件数有限 ~200，O(n·voices) 可控）
-  function addTone(t0Beat, durBeat, hz, vel, wave) {
+  /** 音符写入。opts.slideIn=1 时从 78% 音高 40ms 滑入（人声「噗嗷」感） */
+  function addTone(t0Beat, durBeat, hz, vel, wave, opts) {
+    opts = opts || {};
     start = Math.floor(t0Beat * BEAT * sr);
     end = Math.min(n, Math.ceil((t0Beat + durBeat) * BEAT * sr) + Math.floor(0.006 * sr));
+    var slideIn = opts.slideIn ? 0.78 : 1;
+    var slideMs = opts.slideIn ? 0.04 : 0;
     for (i = Math.max(0, start); i < end; i++) {
       var tt = (i - start) / sr;
       var tb = tt / BEAT;
       var e = envAt(tb, durBeat, vel);
       if (e === 0) continue;
-      phase = tt * hz;
-      out[i] += e * (wave === 'square' ? squarePhase(phase) : triPhase(phase));
+      // 滑音：40ms 内从 78% 音高爬到全音高
+      var f = hz * (slideIn + (1 - slideIn) * Math.min(1, tt / slideMs));
+      out[i] += e * (wave === 'square' ? squarePhase(tt * f) : triPhase(tt * f));
     }
   }
 
-  // 1) 贝斯：每拍两个八分音符 root2/root3 交替，恒动齿轮感
+  // 1) 贝斯：swing 八分 root 高低八度交替，蹦跳齿轮感
   for (var bar = 0; bar < 4; bar++) {
     var root = BASS_ROOTS[bar];
     for (var b = 0; b < 4; b++) {
       var bt = bar * 4 + b;
       addTone(bt, 0.42, midiHz(root), 0.5, 'tri');
-      addTone(bt + 0.5, 0.42, midiHz(root + 12), 0.38, 'tri');
+      addTone(bt + SWING, 0.3, midiHz(root + 12), 0.38, 'tri');
     }
   }
 
-  // 2) 主旋律：方形波 hook
+  // 2) 主旋律：方形波 hook + 重音的高八度回声影（+0.11s，喇叭回声味）
   for (j = 0; j < MELODY.length; j++) {
-    addTone(MELODY[j][0], MELODY[j][1], midiHz(MELODY[j][2]), 0.34 * MELODY[j][3], 'square');
+    var note = MELODY[j];
+    addTone(note[0], note[1], midiHz(note[2]), 0.34 * note[3], 'square', { slideIn: note[4] });
+    if (note[3] >= 0.9) {
+      // 回声影：高八度、1/4 力度、稍短，制造 chip 广场舞喇叭的空间感
+      addTone(note[0] + 0.11 / BEAT, note[1] * 0.55, midiHz(note[2] + 12), 0.085 * note[3], 'square');
+    }
   }
 
-  // 3) 反拍和弦短刺：每拍后半拍三和弦顿音（弹簧感）
+  // 3) 反拍和弦短刺：swing 位置三和弦顿音（弹簧感）
   for (bar = 0; bar < 4; bar++) {
     var ch = CHORDS[bar];
     for (b = 0; b < 4; b++) {
       for (j = 0; j < 3; j++) {
-        addTone(bar * 4 + b + 0.5, 0.2, midiHz(ch[j]), 0.12, 'square');
+        addTone(bar * 4 + b + SWING, 0.18, midiHz(ch[j]), 0.11, 'square');
       }
     }
   }
 
-  // 4) kick：四踩，pitch envelope 150→48Hz
+  // 4) kick：1/3 拍正拍 + 4 拍尾 pickup，swing groove 心跳
   for (b = 0; b < LOOP_BEATS; b++) {
-    start = Math.floor(b * BEAT * sr);
-    var kDur = Math.floor(0.11 * sr);
+    var kickAt = b % 4 === 3 ? b + 0.62 : b; // bar 尾反拍补一脚，推着进下一小节
+    var kv = b % 4 === 3 ? 0.42 : 0.62;
+    start = Math.floor(kickAt * BEAT * sr);
+    var kDur = Math.floor(0.1 * sr);
     for (i = start; i < Math.min(n, start + kDur); i++) {
       var kt = (i - start) / sr;
-      var kf = 48 + (150 - 48) * Math.exp(-kt * 28);
-      var ke = Math.exp(-kt * 26) * 0.62;
-      out[i] += ke * Math.sin(2 * Math.PI * kf * kt);
+      var kf = 46 + (148 - 46) * Math.exp(-kt * 28);
+      out[i] += Math.exp(-kt * 26) * kv * Math.sin(2 * Math.PI * kf * kt);
     }
   }
 
-  // 5) hat：反拍短促 + bar 尾 16 分碎点 fill + bar 头一小撮镲
-  function addHat(t0Beat, durS, vol) {
+  // 5) backbeat 军鼓：每小节 2/4 拍（索引 1、3）噪声爆点
+  function addHit(t0Beat, durS, vol) {
     start = Math.floor(t0Beat * BEAT * sr);
     end = Math.min(n, start + Math.floor(durS * sr));
     for (i = Math.max(0, start); i < end; i++) {
       var ht = (i - start) / sr;
-      out[i] += noise() * vol * Math.exp(-ht / (durS * 0.4));
+      out[i] += noise() * vol * Math.exp(-ht / (durS * 0.35));
     }
   }
-  for (b = 0; b < LOOP_BEATS; b++) {
-    addHat(b + 0.5, 0.03, 0.11);          // 反拍 hat
-    if (b % 4 === 3) {                    // bar 尾 fill
-      addHat(b + 0.75, 0.02, 0.06);
-      addHat(b + 0.875, 0.02, 0.08);
-    }
+  for (bar = 0; bar < 4; bar++) {
+    addHit(bar * 4 + 1, 0.08, 0.17);
+    addHit(bar * 4 + 3, 0.08, 0.17);
   }
-  addHat(0, 0.09, 0.1);                   // bar 头镲，标记循环起点
 
-  // 6) 母线软限幅：轻微 tanh 压一下，chip 更「糊」更魔性，也防 clipping
-  for (i = 0; i < n; i++) out[i] = Math.tanh(out[i] * 1.3) / Math.tanh(1.3) * 0.9;
+  // 6) hat：swing 8 分碎点 + bar 头一小撮镲 + bar4 尾 16 分 fill
+  for (b = 0; b < LOOP_BEATS; b++) {
+    addHit(b + SWING, 0.022, 0.09);                         // 反拍（swing 位置）
+    if (b % 4 === 3) addHit(b + 0.8, 0.018, 0.06);          // bar 尾碎点
+  }
+  addHit(0, 0.09, 0.1);                                     // bar 头镲，标记循环起点
+  addHit(14 + M + 0.19, 0.016, 0.07);                       // 循环前 16 分溜一下
+
+  // 7) 母线软限幅：轻微 tanh 压一下，chip 更「糊」更魔性，也防 clipping
+  for (i = 0; i < n; i++) out[i] = Math.tanh(out[i] * 1.35) / Math.tanh(1.35) * 0.9;
   return out;
 }
 
