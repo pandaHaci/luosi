@@ -1667,6 +1667,22 @@ function hashOf(value) {
   return h >>> 0;
 }
 
+/** 离屏画布工厂：H5 用 DOM canvas，小程序用 wx.createOffscreenCanvas；拿不到返回 null（调用方走直绘回退） */
+function makeCanvas(w, h) {
+  try {
+    if (typeof document !== 'undefined') {
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.ceil(w));
+      c.height = Math.max(1, Math.ceil(h));
+      return c.getContext('2d') ? c : null;
+    }
+    if (typeof wx !== 'undefined' && wx.createOffscreenCanvas) {
+      return wx.createOffscreenCanvas({ type: '2d', width: Math.max(1, Math.ceil(w)), height: Math.max(1, Math.ceil(h)) });
+    }
+  } catch (e) { /* Node 测试环境等无画布场景 */ }
+  return null;
+}
+
 function cloud(ctx, x, y, s) {
   ctx.save();
   ctx.translate(x, y);
@@ -1683,6 +1699,116 @@ function cloud(ctx, x, y, s) {
 
 function colorOf(id) {
   return COLORS[id] || COLORS[0] || { fill: '#9ba7ae', light: '#e0e7ea', dark: '#59666e', symbol: '□' };
+}
+
+/**
+ * 板体静态部分（性能缓存用）：深木底(含投影) + 木面渐变 + 木纹木节 + 内侧亮线。
+ * 只依赖 pts 与 seed（板 id 散列），与实时位姿/描边态无关 → 每板烘一次。
+ */
+function paintBoardBase(g, pts, seed) {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    if (pts[i][0] < minX) minX = pts[i][0];
+    if (pts[i][0] > maxX) maxX = pts[i][0];
+    if (pts[i][1] < minY) minY = pts[i][1];
+    if (pts[i][1] > maxY) maxY = pts[i][1];
+  }
+
+  // 1) 深木底色（向下偏移 3.4 形成厚度与投影）
+  g.shadowColor = 'rgba(79,52,29,.38)';
+  g.shadowBlur = 5;
+  g.shadowOffsetY = 4;
+  polygon(g, pts, 3.4);
+  g.fillStyle = '#a9794f';
+  g.fill();
+  g.shadowColor = 'transparent';
+
+  // 2) 木面渐变
+  const shade = g.createLinearGradient(minX, minY, maxX * 0.5, maxY);
+  shade.addColorStop(0, '#ffe8c5');
+  shade.addColorStop(0.45, '#f3d4ad');
+  shade.addColorStop(1, '#dfb58d');
+  polygon(g, pts);
+  g.fillStyle = shade;
+  g.fill();
+
+  // 3) 木纹 + 木节（裁剪在板内）
+  g.save();
+  polygon(g, pts);
+  g.clip();
+  for (let yy = minY - 7; yy <= maxY + 5; yy += 6.2) {
+    g.beginPath();
+    let first = true;
+    for (let xx = minX - 3; xx <= maxX + 5; xx += 5) {
+      const py = yy + Math.sin(xx / 31 + seed + yy / 21) * 1.45 + Math.sin(xx / 14 + seed) * 0.34;
+      if (first) {
+        g.moveTo(xx, py);
+        first = false;
+      } else g.lineTo(xx, py);
+    }
+    g.strokeStyle = (Math.round(yy) + seed) % 3 === 0 ? 'rgba(143,91,48,.12)' : 'rgba(182,128,73,.095)';
+    g.lineWidth = 0.7;
+    g.stroke();
+  }
+  if (maxX - minX > 70) {
+    const kx = minX + (maxX - minX) * (0.22 + (seed % 36) / 100);
+    const ky = minY + (maxY - minY) * 0.56;
+    g.strokeStyle = 'rgba(157,107,62,.10)';
+    g.lineWidth = 0.7;
+    for (let k = 0; k < 3; k++) {
+      g.beginPath();
+      g.ellipse(kx, ky, 8 + k * 5, 1.3 + k * 1.35, 0, 0, TAU);
+      g.stroke();
+    }
+  }
+  g.restore();
+
+  // 5) 内侧亮线（提前烘进板体；动态描边态只影响第 4 步外描边）
+  g.save();
+  polygon(g, pts);
+  g.clip();
+  polygon(g, pts, 1.3);
+  g.strokeStyle = 'rgba(255,251,226,.62)';
+  g.lineWidth = 1;
+  g.stroke();
+  g.restore();
+}
+
+/** 螺丝头静态部分（性能缓存用）：下沉暗底 + 球面渐变 + 高光弧 + 颜色符号。只依赖颜色与半径。 */
+function paintScrewHead(g, rr, color) {
+  // 下沉暗底（厚度感）
+  g.shadowColor = 'rgba(70,43,22,.22)';
+  g.shadowBlur = 2;
+  g.shadowOffsetY = 2;
+  circle(g, 0, 2.1, rr);
+  g.fillStyle = color.dark;
+  g.fill();
+  g.shadowColor = 'transparent';
+
+  // 球面渐变
+  const grad = g.createRadialGradient(-rr * 0.4, -rr * 0.48, 0.3, 0, 0, rr * 1.28);
+  grad.addColorStop(0, color.light);
+  grad.addColorStop(0.48, color.fill);
+  grad.addColorStop(1, color.fill);
+  circle(g, 0, 0, rr);
+  g.fillStyle = grad;
+  g.fill();
+  g.lineWidth = 1.8;
+  g.strokeStyle = color.dark;
+  g.stroke();
+
+  // 高光弧
+  g.beginPath();
+  g.arc(0, 0.3, rr - 2.2, Math.PI * 1.05, Math.PI * 1.6);
+  g.strokeStyle = 'rgba(255,255,255,.62)';
+  g.lineWidth = 2;
+  g.stroke();
+
+  // 颜色符号
+  text(g, color.symbol || '＋', 0, 0.5, rr * 1.25, color.dark, 900);
 }
 
 function slotAt(index, capacity) {
@@ -1711,7 +1837,15 @@ function createRenderer(ctx, opts) {
     poses: {}, // boardId -> 实时位姿
     falling: [], // 掉落刚体
     images: opts.images || {},
-    t0: now()
+    t0: now(),
+    // —— 离屏 sprite 缓存：背景 / 每块板体（木纹重头）/ 每色螺丝头 ——
+    // 性能（2026-12 反馈卡顿）：原实现每帧全量重画背景渐变+云+木屋、每板 shadowBlur+
+    // 渐变+木纹裁剪笔画、每螺丝 shadowBlur+径向渐变+文字（实测每帧 ~55 个渐变对象、
+    // 下落期 18ms+/107ms 尖峰）。缓存后逐帧只剩 drawImage + 少量描边。
+    boardTex: {},      // boardId -> 板体烘焙图（木纹纹理随 points+seed 定，与位姿无关）
+    screwTex: {},      // 'colorId|radius' -> 螺丝头烘焙图
+    _bgStore: {},      // 'bg' -> 背景烘焙图
+    _sdpr: Math.min(opts.dpr || 1, 2) // sprite 采样密度钳到 2（dpr3 设备省一半以上显存，肉眼无差）
   };
 
   r.resize = function (w, h, dpr) {
@@ -1726,8 +1860,36 @@ function createRenderer(ctx, opts) {
     r.scale = Math.min(r.width / W, r.height / H);
     r.ox = (r.width - W * r.scale) / 2;
     r.oy = (r.height - H * r.scale) / 2;
+    // 采样密度随 dpr 变化，全部缓存作废重烘
+    r._sdpr = Math.min(r.dpr || 1, 2);
+    r.boardTex = {};
+    r.screwTex = {};
+    r._bgStore = {};
   };
   r.resize(r.width, r.height, r.dpr);
+
+  /**
+   * 取（或烘焙）离屏 sprite。返回 { canvas, w, h }（w/h 为像素宽高）；
+   * 环境不支持离屏画布（Node 测试等）返回 null，调用方走原直绘路径。
+   * @param store 缓存字典（挂 r 上，随 resize/reset 失效）
+   * @param drawFn 在 sprite 的逻辑坐标系里作画（已按 _sdpr 放大）
+   */
+  r.sprite = function (store, key, w, h, drawFn) {
+    const s = r._sdpr;
+    const bw = Math.max(1, Math.ceil(w * s));
+    const bh = Math.max(1, Math.ceil(h * s));
+    let e = store[key];
+    if (e && e.w === bw && e.h === bh) return e;
+    const cv = makeCanvas(bw, bh);
+    if (!cv) return null;
+    const c2 = cv.getContext && cv.getContext('2d');
+    if (!c2) return null;
+    c2.setTransform(s, 0, 0, s, 0, 0);
+    drawFn(c2);
+    e = { canvas: cv, w: bw, h: bh };
+    store[key] = e;
+    return e;
+  };
 
   /** 画布坐标 -> 板区逻辑坐标 */
   r.toStage = function (px, py) {
@@ -1741,6 +1903,8 @@ function createRenderer(ctx, opts) {
     r.poses = {};
     r.falling = [];
     r.matches = [];
+    r.boardTex = {};          // 板 id 跨关卡会重用（b0/b1...），纹理必须随关卡重烘
+    r._orderedSrc = null;
   };
 
   /* ------------------------- 实时位姿 ------------------------- */
@@ -1918,17 +2082,7 @@ function createRenderer(ctx, opts) {
     ctx.translate(board.x, board.y);
     ctx.rotate(angle);
 
-    // 1) 深木底色（向下偏移 3.4 形成厚度与投影）
-    ctx.globalAlpha = woodAlpha;
-    ctx.shadowColor = 'rgba(79,52,29,.38)';
-    ctx.shadowBlur = 5;
-    ctx.shadowOffsetY = 4;
-    polygon(ctx, pts, 3.4);
-    ctx.fillStyle = '#a9794f';
-    ctx.fill();
-    ctx.shadowColor = 'transparent';
-
-    // 2) 木面渐变
+    // 板体静态部分（深木底+渐变+木纹+内亮线）烘焙缓存：木纹笔画是逐帧成本大头
     let minX = Infinity;
     let maxX = -Infinity;
     let minY = Infinity;
@@ -1939,63 +2093,28 @@ function createRenderer(ctx, opts) {
       if (pts[i][1] < minY) minY = pts[i][1];
       if (pts[i][1] > maxY) maxY = pts[i][1];
     }
-    const shade = ctx.createLinearGradient(minX, minY, maxX * 0.5, maxY);
-    shade.addColorStop(0, '#ffe8c5');
-    shade.addColorStop(0.45, '#f3d4ad');
-    shade.addColorStop(1, '#dfb58d');
-    polygon(ctx, pts);
-    ctx.fillStyle = shade;
-    ctx.fill();
-
-    // 3) 木纹 + 木节（裁剪在板内）
-    ctx.save();
-    polygon(ctx, pts);
-    ctx.clip();
     const seed = hashOf(board.id) % 1000;
-    for (let yy = minY - 7; yy <= maxY + 5; yy += 6.2) {
-      ctx.beginPath();
-      let first = true;
-      for (let xx = minX - 3; xx <= maxX + 5; xx += 5) {
-        const py = yy + Math.sin(xx / 31 + seed + yy / 21) * 1.45 + Math.sin(xx / 14 + seed) * 0.34;
-        if (first) {
-          ctx.moveTo(xx, py);
-          first = false;
-        } else ctx.lineTo(xx, py);
-      }
-      ctx.strokeStyle = (Math.round(yy) + seed) % 3 === 0 ? 'rgba(143,91,48,.12)' : 'rgba(182,128,73,.095)';
-      ctx.lineWidth = 0.7;
-      ctx.stroke();
+    const M = 14; // 留白盖住 shadowBlur5+投影偏移4
+    const bw = maxX - minX + M * 2;
+    const bh = maxY - minY + M * 2;
+    ctx.globalAlpha = woodAlpha;
+    const tex = r.sprite(r.boardTex, board.id, bw, bh, (g) => {
+      g.translate(-(minX - M), -(minY - M));
+      paintBoardBase(g, pts, seed);
+    });
+    if (tex) {
+      ctx.drawImage(tex.canvas, minX - M, minY - M, bw, bh);
+    } else {
+      paintBoardBase(ctx, pts, seed); // 无离屏画布环境直绘回退
     }
-    if (maxX - minX > 70) {
-      const kx = minX + (maxX - minX) * (0.22 + (seed % 36) / 100);
-      const ky = minY + (maxY - minY) * 0.56;
-      ctx.strokeStyle = 'rgba(157,107,62,.10)';
-      ctx.lineWidth = 0.7;
-      for (let k = 0; k < 3; k++) {
-        ctx.beginPath();
-        ctx.ellipse(kx, ky, 8 + k * 5, 1.3 + k * 1.35, 0, 0, TAU);
-        ctx.stroke();
-      }
-    }
-    ctx.restore();
 
-    // 4) 描边（提示 / 遮挡有不同强调色）
+    // 4) 描边（提示 / 遮挡有不同强调色）——随提示/遮挡态变化，保持逐帧
     const isHintBoard = o.hintBoard && o.hintBoard === board.id;
     const isBlocked = o.blockedBoard === board.id;
     polygon(ctx, pts);
     ctx.lineWidth = isBlocked ? 5 : isHintBoard ? 3.5 : 2.3;
     ctx.strokeStyle = isBlocked ? '#a63e2b' : isHintBoard ? '#d49825' : '#805a3f';
     ctx.stroke();
-
-    // 5) 内侧亮线
-    ctx.save();
-    polygon(ctx, pts);
-    ctx.clip();
-    polygon(ctx, pts, 1.3);
-    ctx.strokeStyle = 'rgba(255,251,226,.62)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.restore();
 
     // 板体画完：恢复全透明度，孔洞与螺丝不受透视影响
     ctx.globalAlpha = 1;
@@ -2083,36 +2202,18 @@ function createRenderer(ctx, opts) {
     ctx.scale(scale, scale);
     if (o.rotation) ctx.rotate(o.rotation);
 
-    // 下沉暗底（厚度感）
-    ctx.shadowColor = 'rgba(70,43,22,.22)';
-    ctx.shadowBlur = 2;
-    ctx.shadowOffsetY = 2;
-    circle(ctx, 0, 2.1, rr);
-    ctx.fillStyle = color.dark;
-    ctx.fill();
-    ctx.shadowColor = 'transparent';
-
-    // 球面渐变
-    const grad = ctx.createRadialGradient(-rr * 0.4, -rr * 0.48, 0.3, 0, 0, rr * 1.28);
-    grad.addColorStop(0, color.light);
-    grad.addColorStop(0.48, color.fill);
-    grad.addColorStop(1, color.fill);
-    circle(ctx, 0, 0, rr);
-    ctx.fillStyle = grad;
-    ctx.fill();
-    ctx.lineWidth = 1.8;
-    ctx.strokeStyle = color.dark;
-    ctx.stroke();
-
-    // 高光弧
-    ctx.beginPath();
-    ctx.arc(0, 0.3, rr - 2.2, Math.PI * 1.05, Math.PI * 1.6);
-    ctx.strokeStyle = 'rgba(255,255,255,.62)';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-
-    // 颜色符号
-    text(ctx, color.symbol || '＋', 0, 0.5, rr * 1.25, color.dark, 900);
+    // 螺丝头静态部分烘焙缓存（每色×半径一张）；外圈高亮/压暗/悬停态仍逐帧画
+    const PAD = 8; // 盖住 shadowBlur2+偏移2
+    const key = colorId + '|' + Math.round(rr);
+    const sp = r.sprite(r.screwTex, key, (rr + PAD) * 2, (rr + PAD) * 2, (g) => {
+      g.translate(rr + PAD, rr + PAD);
+      paintScrewHead(g, rr, color);
+    });
+    if (sp) {
+      ctx.drawImage(sp.canvas, -(rr + PAD), -(rr + PAD), (rr + PAD) * 2, (rr + PAD) * 2);
+    } else {
+      paintScrewHead(ctx, rr, color); // 无离屏画布环境直绘回退
+    }
 
     // 露出发亮圈 / 被遮挡压暗
     if (o.exposed === true) {
@@ -2136,18 +2237,21 @@ function createRenderer(ctx, opts) {
 
   /* ------------------------- 场景 ------------------------- */
 
-  r.drawBackground = function (state, o) {
-    const ctx = r.ctx;
-    const sky = ctx.createLinearGradient(0, 0, 0, 540);
+  /**
+   * 场景静态部分（性能缓存用）：天空渐变 + 云 + 木屋框 + 内衬/内墙/立柱/横梁。
+   * 与小橘猫/结算文案解耦——那两样逐帧动态，画在缓存底图之上。
+   */
+  function paintSceneBase(g) {
+    const sky = g.createLinearGradient(0, 0, 0, 540);
     sky.addColorStop(0, '#8edcee');
     sky.addColorStop(0.6, '#c3eced');
     sky.addColorStop(1, '#e3f4df');
-    ctx.fillStyle = sky;
-    ctx.fillRect(0, 0, W, H);
+    g.fillStyle = sky;
+    g.fillRect(0, 0, W, H);
 
-    cloud(ctx, 38, 53, 0.75);
-    cloud(ctx, 411, 115, 1.0);
-    cloud(ctx, 71, 294, 0.55);
+    cloud(g, 38, 53, 0.75);
+    cloud(g, 411, 115, 1.0);
+    cloud(g, 71, 294, 0.55);
 
     // 木屋框：内衬 + 内墙 + 双立柱 + 上下横梁
     const x = HOUSE.left;
@@ -2155,34 +2259,42 @@ function createRenderer(ctx, opts) {
     const w = HOUSE.width;
     const h = HOUSE.height;
 
-    ctx.fillStyle = '#fae4b0';
-    rounded(ctx, x + 9, y + 9, w - 18, h - 18, 14);
-    ctx.fill();
-    ctx.fillStyle = '#bde2d4';
-    rounded(ctx, x + 18, y + 19, w - 36, h - 36, 8);
-    ctx.fill();
+    g.fillStyle = '#fae4b0';
+    rounded(g, x + 9, y + 9, w - 18, h - 18, 14);
+    g.fill();
+    g.fillStyle = '#bde2d4';
+    rounded(g, x + 18, y + 19, w - 36, h - 36, 8);
+    g.fill();
 
-    const cabin = ctx.createLinearGradient(x, 0, x + w, 0);
+    const cabin = g.createLinearGradient(x, 0, x + w, 0);
     cabin.addColorStop(0, '#b67c45');
     cabin.addColorStop(0.45, '#deb174');
     cabin.addColorStop(1, '#a56b3d');
-    ctx.fillStyle = cabin;
+    g.fillStyle = cabin;
     [x, x + w - 13].forEach(function (xx) {
-      rounded(ctx, xx, y, 13, h, 4);
-      ctx.fill();
-      ctx.strokeStyle = '#785332';
-      ctx.lineWidth = 2;
-      ctx.stroke();
+      rounded(g, xx, y, 13, h, 4);
+      g.fill();
+      g.strokeStyle = '#785332';
+      g.lineWidth = 2;
+      g.stroke();
     });
     [y, y + h - 16].forEach(function (yy) {
-      rounded(ctx, x - 8, yy, w + 16, 19, 5);
-      ctx.fillStyle = '#e8b469';
-      ctx.fill();
-      ctx.strokeStyle = '#8d613b';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-      line(ctx, x - 1, yy + 4, x + w + 1, yy + 4, '#ffe4a1', 3);
+      rounded(g, x - 8, yy, w + 16, 19, 5);
+      g.fillStyle = '#e8b469';
+      g.fill();
+      g.strokeStyle = '#8d613b';
+      g.lineWidth = 2;
+      g.stroke();
+      line(g, x - 1, yy + 4, x + w + 1, yy + 4, '#ffe4a1', 3);
     });
+  }
+
+  r.drawBackground = function (state, o) {
+    const ctx = r.ctx;
+    // 静态场景整块烘焙，逐帧只 blit 一次
+    const bg = r.sprite(r._bgStore, 'bg', W, H, paintSceneBase);
+    if (bg) ctx.drawImage(bg.canvas, 0, 0, W, H);
+    else paintSceneBase(ctx); // 无离屏画布环境直绘回退
 
     r.drawMascot(ctx, 161, 207, 158, 171, state.status === 'won', o);
 
@@ -2469,8 +2581,12 @@ function createRenderer(ctx, opts) {
 
     r.drawBackground(state, { now: t, reduced: o.reduced });
 
-    // 木板按 layer 升序（后画的在上）
-    const ordered = state.boards.slice().sort((a, b) => (a.layer || 0) - (b.layer || 0));
+    // 木板按 layer 升序（后画的在上）；层级与板序在关卡内不变，按 state.boards 引用缓存免每帧排序
+    if (r._orderedSrc !== state.boards) {
+      r._orderedSrc = state.boards;
+      r._ordered = state.boards.slice().sort((a, b) => (a.layer || 0) - (b.layer || 0));
+    }
+    const ordered = r._ordered;
     for (let i = 0; i < ordered.length; i++) {
       const b = ordered[i];
       if (b.status === 'gone') {
@@ -3119,7 +3235,7 @@ module.exports = { play, MATCH_BURST, startBgm, stopBgm };
   const renderer = rendererMod.createRenderer(canvas.getContext('2d'), {
     width: 480,
     height: 620,
-    dpr: Math.min(window.devicePixelRatio || 1, 3),
+    dpr: Math.min(window.devicePixelRatio || 1, 2),
     images: { mascot: mascotImg }
   });
 
@@ -4559,7 +4675,7 @@ module.exports = { play, MATCH_BURST, startBgm, stopBgm };
   function layout() {
     const surface = canvas.parentElement;
     const rect = surface.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     renderer.resize(rect.width, rect.height, dpr);
   }
   window.addEventListener('resize', layout);
