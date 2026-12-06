@@ -2580,6 +2580,192 @@ module.exports = { createRenderer, configure, coreScrewPos, HEAD, BOARD_SCALE, B
 
 });
 
+/* ==== bgm  ← miniprogram/game/bgm.js ==== */
+__def("bgm", function (module, exports, require) {
+/**
+ * 背景音乐：原创魔性 chiptune 循环（纯数学渲染，零音频依赖）
+ * ---------------------------------------------------------------
+ * 设计目标：羊了个羊式的「短循环 + 强节奏 + 上口旋律」，让人放着放着就跟着哼。
+ * 结构：128 BPM、4/4、四小节（C - G - Am - F），16 拍 = 7.5s 无缝循环。
+ * 编制（全部程序合成）：
+ *   - 方形波主旋律（上口 hook，pentatonic 走向，尾音带引导音勾回开头）
+ *   - 三角波贝斯（八分音符 root 高低八度交替，齿轮感永动）
+ *   - 四踩 kick + 反拍 hat（bar 尾加 16 分碎点做 fill，勾人期待下一轮）
+ *   - 反拍和弦短刺（每拍后半拍三和弦顿音，弹簧感）
+ *
+ * 双端复用（作曲单一来源，改这里 = 两端一起换歌）：
+ *   - H5：build-h5.js 内联本模块，sfx.js 调 render() 生成 AudioBuffer loop=true 循环
+ *   - 小程序：node tools/gen-bgm-wav.js 跑本模块渲染出 assets/bgm.wav，
+ *     InnerAudioContext loop=true 播放（WAV 是裸 PCM，循环点零间隙，比 MP3 无缝）
+ *
+ * 确定性：噪声用固定种子 LCG，同一采样率两次渲染逐位一致（测试依赖）。
+ */
+
+/** 每拍秒数：128 BPM */
+var BEAT = 60 / 128;
+/** 循环总拍数：4 小节 × 4 拍 */
+var LOOP_BEATS = 16;
+
+/* ---------------------------- 作曲数据 ---------------------------- */
+
+// 每小节贝斯 root（MIDI）：C3 / G2 / A2 / F2
+var BASS_ROOTS = [48, 43, 45, 41];
+
+// 主旋律 [起始拍, 时值拍, MIDI, 力度]。四小节 hook：起音勾人、尾音 D5 勾回开头 E5。
+var MELODY = [
+  // bar1 C：E-G-C6 高音起手，主题亮相
+  [0, 0.5, 76, 1.0], [0.5, 0.5, 79, 0.9], [1, 0.75, 84, 1.0], [1.75, 0.25, 79, 0.7],
+  [2, 0.5, 81, 0.9], [2.5, 0.5, 79, 0.85], [3, 0.5, 76, 0.85], [3.5, 0.5, 74, 0.8],
+  // bar2 G：绕回落 C5，问句收尾
+  [4, 0.5, 74, 0.9], [4.5, 0.5, 76, 0.85], [5, 0.75, 79, 1.0], [5.75, 0.25, 76, 0.7],
+  [6, 0.75, 74, 0.9], [6.75, 0.25, 71, 0.7], [7, 1.0, 72, 0.95],
+  // bar3 Am：低位起步向上推，情绪抬升
+  [8, 0.5, 69, 0.85], [8.5, 0.5, 72, 0.9], [9, 0.75, 76, 1.0], [9.75, 0.25, 72, 0.7],
+  [10, 0.5, 76, 0.9], [10.5, 0.5, 79, 0.9], [11, 1.0, 81, 1.0],
+  // bar4 F：G-F-E-D 阶梯下落，最后 D5 悬停半拍勾回开头 E5（循环魔性的关键）
+  [12, 0.5, 79, 0.9], [12.5, 0.5, 77, 0.85], [13, 0.75, 76, 0.95], [13.75, 0.25, 74, 0.75],
+  [14, 0.5, 72, 0.85], [14.5, 0.5, 74, 0.85], [15, 0.75, 76, 0.9], [15.75, 0.25, 74, 0.7]
+];
+
+// 和弦三音（MIDI，oct4）：反拍顿音用。C:CEG / G:GBD / Am:ACE / F:FAC
+var CHORDS = [
+  [60, 64, 67],
+  [59, 62, 67],
+  [60, 64, 69],
+  [60, 65, 69]
+];
+
+/* ---------------------------- 合成基元 ---------------------------- */
+
+function midiHz(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+
+/** 方形波（奇次谐波叠加，比 sign(sin) 柔一点但不失 chip 味） */
+function squarePhase(phase) {
+  return phase % 1 < 0.5 ? 1 : -1;
+}
+
+/** 三角波 */
+function triPhase(phase) {
+  var p = phase % 1;
+  return p < 0.25 ? p * 4 : p < 0.75 ? 2 - p * 4 : p * 4 - 4;
+}
+
+/** 音符包络：4ms 快起 + 幂次衰减（staccato 感），末端精确归零防爆音 */
+function envAt(t, dur, vel) {
+  if (t < 0 || t >= dur) return 0;
+  var attack = 0.004;
+  var a = t < attack ? t / attack : 1;
+  var d = Math.pow(1 - t / dur, 1.4);
+  return a * d * vel;
+}
+
+/** 固定种子 LCG 噪声（确定性） */
+function makeNoise(seed) {
+  var s = seed >>> 0;
+  return function () {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return (s / 4294967296) * 2 - 1;
+  };
+}
+
+/* ---------------------------- 主渲染 ---------------------------- */
+
+/**
+ * 渲染整段循环。返回 Float32Array（长度恰好 = round(sampleRate × 7.5)，
+ * 末尾即循环点，loop=true 播放零间隙）。
+ * 不依赖 AudioContext/DOM，Node 与浏览器均可直接调用。
+ */
+function render(sampleRate) {
+  var sr = sampleRate || 22050;
+  var n = Math.round(sr * BEAT * LOOP_BEATS);
+  var out = new Float32Array(n);
+  var noise = makeNoise(0x51C0);
+  var i, j, t0, start, end, phase, f;
+
+  // 逐音符直接往采样上叠（事件数有限 ~200，O(n·voices) 可控）
+  function addTone(t0Beat, durBeat, hz, vel, wave) {
+    start = Math.floor(t0Beat * BEAT * sr);
+    end = Math.min(n, Math.ceil((t0Beat + durBeat) * BEAT * sr) + Math.floor(0.006 * sr));
+    for (i = Math.max(0, start); i < end; i++) {
+      var tt = (i - start) / sr;
+      var tb = tt / BEAT;
+      var e = envAt(tb, durBeat, vel);
+      if (e === 0) continue;
+      phase = tt * hz;
+      out[i] += e * (wave === 'square' ? squarePhase(phase) : triPhase(phase));
+    }
+  }
+
+  // 1) 贝斯：每拍两个八分音符 root2/root3 交替，恒动齿轮感
+  for (var bar = 0; bar < 4; bar++) {
+    var root = BASS_ROOTS[bar];
+    for (var b = 0; b < 4; b++) {
+      var bt = bar * 4 + b;
+      addTone(bt, 0.42, midiHz(root), 0.5, 'tri');
+      addTone(bt + 0.5, 0.42, midiHz(root + 12), 0.38, 'tri');
+    }
+  }
+
+  // 2) 主旋律：方形波 hook
+  for (j = 0; j < MELODY.length; j++) {
+    addTone(MELODY[j][0], MELODY[j][1], midiHz(MELODY[j][2]), 0.34 * MELODY[j][3], 'square');
+  }
+
+  // 3) 反拍和弦短刺：每拍后半拍三和弦顿音（弹簧感）
+  for (bar = 0; bar < 4; bar++) {
+    var ch = CHORDS[bar];
+    for (b = 0; b < 4; b++) {
+      for (j = 0; j < 3; j++) {
+        addTone(bar * 4 + b + 0.5, 0.2, midiHz(ch[j]), 0.12, 'square');
+      }
+    }
+  }
+
+  // 4) kick：四踩，pitch envelope 150→48Hz
+  for (b = 0; b < LOOP_BEATS; b++) {
+    start = Math.floor(b * BEAT * sr);
+    var kDur = Math.floor(0.11 * sr);
+    for (i = start; i < Math.min(n, start + kDur); i++) {
+      var kt = (i - start) / sr;
+      var kf = 48 + (150 - 48) * Math.exp(-kt * 28);
+      var ke = Math.exp(-kt * 26) * 0.62;
+      out[i] += ke * Math.sin(2 * Math.PI * kf * kt);
+    }
+  }
+
+  // 5) hat：反拍短促 + bar 尾 16 分碎点 fill + bar 头一小撮镲
+  function addHat(t0Beat, durS, vol) {
+    start = Math.floor(t0Beat * BEAT * sr);
+    end = Math.min(n, start + Math.floor(durS * sr));
+    for (i = Math.max(0, start); i < end; i++) {
+      var ht = (i - start) / sr;
+      out[i] += noise() * vol * Math.exp(-ht / (durS * 0.4));
+    }
+  }
+  for (b = 0; b < LOOP_BEATS; b++) {
+    addHat(b + 0.5, 0.03, 0.11);          // 反拍 hat
+    if (b % 4 === 3) {                    // bar 尾 fill
+      addHat(b + 0.75, 0.02, 0.06);
+      addHat(b + 0.875, 0.02, 0.08);
+    }
+  }
+  addHat(0, 0.09, 0.1);                   // bar 头镲，标记循环起点
+
+  // 6) 母线软限幅：轻微 tanh 压一下，chip 更「糊」更魔性，也防 clipping
+  for (i = 0; i < n; i++) out[i] = Math.tanh(out[i] * 1.3) / Math.tanh(1.3) * 0.9;
+  return out;
+}
+
+module.exports = {
+  render: render,
+  BEAT: BEAT,
+  LOOP_BEATS: LOOP_BEATS,
+  /** 循环时长（秒）：H5 与小程序播放层共用，测试校验长度 */
+  LOOP_SECONDS: BEAT * LOOP_BEATS
+};
+
+});
+
 /* ==== sfx  ← miniprogram/game/sfx.js ==== */
 __def("sfx", function (module, exports, require) {
 /**
@@ -2603,6 +2789,8 @@ __def("sfx", function (module, exports, require) {
  */
 
 /* global wx */
+var bgm = require('./bgm.js');
+
 function isMiniProgram() {
   return typeof wx !== 'undefined' && typeof window === 'undefined';
 }
@@ -2759,6 +2947,44 @@ function lose(c) {
   later(c, 0.16, () => tone(c, { type: 'sine', f0: 311, dur: 0.26, vol: 0.12 }));
 }
 
+/* ---------------------------- 背景音乐（H5） ---------------------------- */
+/**
+ * BGM 播放：bgm.js 渲染出的循环 buffer 用 loop=true 无缝循环。
+ * 与逐音调度的音效不同，loop buffer 天然免疫挂起/时钟漂移：
+ * context 挂起时整条暂停，resume 后从暂停点继续，循环点永不丢。
+ *
+ * 小程序端走 assets/bgm.wav + InnerAudioContext（页面层负责），这里直接跳过。
+ * 渲染固定用 22050Hz（与 ctx.sampleRate 不同时浏览器自动重采样），~100ms 一次性成本。
+ */
+let bgmSource = null;
+let bgmGain = null;
+let bgmData = null;
+
+function startBgm(enabled, ctxOverride) {
+  if (!enabled) { stopBgm(); return; }
+  const c = ctxOverride || ensureCtx();
+  if (!c || isMiniProgram()) return;
+  if (bgmSource) return; // 幂等：已在播
+  if (!bgmData) bgmData = bgm.render(22050);
+  const buf = c.createBuffer(1, bgmData.length, 22050);
+  buf.getChannelData(0).set(bgmData);
+  bgmSource = c.createBufferSource();
+  bgmSource.buffer = buf;
+  bgmSource.loop = true;
+  bgmGain = c.createGain();
+  bgmGain.gain.value = 0.4; // 合成端已限幅到 0.9 峰值，这里再留 headroom 不压过音效
+  bgmSource.connect(bgmGain).connect(c.destination);
+  if (c.state !== 'running') resumeCtx(c); // 挂起时先拉起；buffer start 不怕排队
+  bgmSource.start(0);
+}
+
+function stopBgm() {
+  if (!bgmSource) return;
+  try { bgmSource.stop(); bgmSource.disconnect(); } catch (e) { /* ignore */ }
+  bgmSource = null;
+  bgmGain = null;
+}
+
 /** 排一批事件对应的音（play 的分发路径；长延迟由 later 接管） */
 function schedule(events, c) {
   let combo = 0;
@@ -2792,7 +3018,7 @@ function play(events, enabled, ctxOverride) {
   schedule(events, c);
 }
 
-module.exports = { play, MATCH_BURST };
+module.exports = { play, MATCH_BURST, startBgm, stopBgm };
 
 });
 </script>
@@ -2844,7 +3070,7 @@ module.exports = { play, MATCH_BURST };
   let profile = loadProfile();
   function loadProfile() {
     // 默认悠闲模式：游戏定位是解压，新玩家先获得低挫败体验（评估报告 P0-1）
-    const d = { unlocked: 1, cleared: [], mode: 'zen', settings: { sound: true, vibrate: true, reducedMotion: false, autoHint: true }, best: {}, items: { sweep: 1, peek: 1 } };
+    const d = { unlocked: 1, cleared: [], mode: 'zen', settings: { sound: true, music: true, vibrate: true, reducedMotion: false, autoHint: true }, best: {}, items: { sweep: 1, peek: 1 } };
     try {
       const raw = localStorage.getItem(SAVE_KEY);
       if (raw) {
@@ -3120,6 +3346,13 @@ module.exports = { play, MATCH_BURST };
     buzz(events);
     __req('./sfx').play(events, profile.settings.sound);
   }
+
+  // BGM 启动搭「任意首次手势」便车：浏览器自动播放策略要求用户手势，
+  // 且不能只盯「点中螺丝」——点空白、按钮、弹窗都算首次交互（点空白走 nudge 分支
+  // 根本不经过 playFx）。document 级一次性监听，trigger 后由 toggle-music 接管开/关。
+  document.addEventListener('pointerdown', function () {
+    __req('./sfx').startBgm(profile.settings.music);
+  }, { once: true });
 
   /* ------------------------------ 主循环 ------------------------------ */
   function frame(now) {
@@ -3682,6 +3915,7 @@ module.exports = { play, MATCH_BURST };
       '<button class="mode-btn' + (profile.mode === 'zen' ? ' on' : '') + '" data-action="set-mode" data-mode="zen">悠闲</button>' +
       '<button class="mode-btn' + (profile.mode === 'challenge' ? ' on' : '') + '" data-action="set-mode" data-mode="challenge">挑战</button></span></div>' +
       '<div class="toggle-row"><span>游戏音效<small>拧动、配对与结算声音</small></span><button class="switch" role="switch" aria-label="游戏音效" aria-checked="' + profile.settings.sound + '" data-action="toggle-sound"></button></div>' +
+      '<div class="toggle-row"><span>背景音乐<small>魔性循环 BGM，关掉世界就安静了</small></span><button class="switch" role="switch" aria-label="背景音乐" aria-checked="' + profile.settings.music + '" data-action="toggle-music"></button></div>' +
       '<div class="toggle-row"><span>震动反馈<small>拧钉与消除时的短震（移动端生效，正式版对接小程序震动 API）</small></span><button class="switch" role="switch" aria-label="震动反馈" aria-checked="' + profile.settings.vibrate + '" data-action="toggle-vibrate"></button></div>' +
       '<div class="toggle-row"><span>自动提示<small>停稳后30秒未操作，轻轻提醒一次</small></span><button class="switch" role="switch" aria-label="自动提示" aria-checked="' + profile.settings.autoHint + '" data-action="toggle-autohint"></button></div>' +
       '<div class="small-links"><button data-action="help">玩法说明</button><button data-action="room">我的小屋</button>' +
@@ -3856,6 +4090,11 @@ module.exports = { play, MATCH_BURST };
     const action = el.getAttribute('data-action');
     if (action === 'resume') { paused = false; closeDialog(); }
     else if (action === 'toggle-sound') { profile.settings.sound = !profile.settings.sound; saveProfile(); el.setAttribute('aria-checked', profile.settings.sound); }
+    else if (action === 'toggle-music') {
+      profile.settings.music = !profile.settings.music; saveProfile();
+      el.setAttribute('aria-checked', profile.settings.music);
+      __req('./sfx').startBgm(profile.settings.music);
+    }
     else if (action === 'toggle-vibrate') { profile.settings.vibrate = !profile.settings.vibrate; saveProfile(); el.setAttribute('aria-checked', profile.settings.vibrate); }
     else if (action === 'toggle-autohint') { profile.settings.autoHint = !profile.settings.autoHint; saveProfile(); el.setAttribute('aria-checked', profile.settings.autoHint); }
     else if (action === 'goto') { const n = Number(el.getAttribute('data-level')); if (n) { closeDialog(); startLevel(n); } }
@@ -3880,7 +4119,7 @@ module.exports = { play, MATCH_BURST };
   /* 阻止 setDialog 里统一绑定与这里重复触发：handleAction 忽略这里处理过的 action */
   const _origHandle = handleAction;
   handleAction = function (action, el) {
-    if (action === 'goto' || action === 'resume' || action === 'toggle-sound' || action === 'toggle-vibrate' || action === 'toggle-autohint' || action === 'set-mode' || action === 'run-resume' || action === 'run-discard') return;
+    if (action === 'goto' || action === 'resume' || action === 'toggle-sound' || action === 'toggle-music' || action === 'toggle-vibrate' || action === 'toggle-autohint' || action === 'set-mode' || action === 'run-resume' || action === 'run-discard') return;
     _origHandle(action, el);
   };
 
